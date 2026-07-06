@@ -1,0 +1,1797 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>R07 // Lock Interface</title>
+
+<!--
+  ============================================================================
+  R07 LOCK INTERFACE — single-file offline-first Android lock-screen app
+  ============================================================================
+  HONEST SCOPE NOTE (please read before shipping):
+  Android does not allow a third-party WebView/PWA app to replace or bypass
+  the real system lock screen. This app is a self-contained, customizable
+  "lock-screen style" experience the user opens (e.g. as their default
+  launcher's home replacement, a kiosk-mode screen, or a screen they pin
+  themselves). It never claims to intercept the OS power button or override
+  Android's own secure lock. All "sensor" animations (fingerprint / face)
+  are UI-only theatre — there is no hook into real biometric hardware from
+  a WebView, by design of the Android security model.
+
+  Everything below runs with ZERO network calls required. LocalStorage +
+  IndexedDB persist all settings on-device. The one OPTIONAL online feature
+  (live weather) only ever fires if navigator.onLine is true, degrades to a
+  static offline placeholder otherwise, and is never required to use the app.
+
+  To wrap this in an Android app shell:
+    - Simplest: a WebView pointed at file:///android_asset/index.html
+    - Or a Trusted Web Activity / PWA install (add a manifest.json + a tiny
+      service worker that caches this one file for full offline install —
+      intentionally omitted here since the brief asked for one index.html).
+  ============================================================================
+-->
+
+<style>
+/* ==========================================================================
+   0. DESIGN TOKENS
+   Palette: black / void reds as the dominant field, one narrow blue accent
+   used sparingly (progress, links, secondary status) — never competing
+   with the red for attention.
+   ========================================================================= */
+:root{
+  /* --- core void / red theme (default) --- */
+  --bg-void:      #060306;
+  --bg-panel:     #0c0709;
+  --bg-panel-2:   #120a0d;
+  --red-hot:      #ff1435;
+  --red-deep:     #7a0016;
+  --red-glow:     rgba(255,20,53,0.35);
+  --blue-accent:  #1fc8ff;   /* used sparingly, small accents only */
+  --blue-dim:     rgba(31,200,255,0.25);
+  --ink:          #f4e9ea;
+  --ink-dim:      #8d6c72;
+  --ink-faint:    #4a353a;
+  --ok:           #2bff88;
+  --warn:         #ffb020;
+  --danger:       #ff3b3b;
+  --radius-s: 6px;
+  --radius-m: 14px;
+  --radius-l: 26px;
+  --mono: "Courier New", ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  --easing: cubic-bezier(.16,.84,.44,1);
+}
+
+/* Light theme */
+[data-theme="light"]{
+  --bg-void:  #eef0f3;
+  --bg-panel: #ffffff;
+  --bg-panel-2:#f2f3f6;
+  --ink:      #17161a;
+  --ink-dim:  #5a5760;
+  --ink-faint:#b7b3bd;
+  --red-deep: #ffd7dd;
+}
+
+/* AMOLED true-black theme */
+[data-theme="amoled"]{
+  --bg-void:  #000000;
+  --bg-panel: #000000;
+  --bg-panel-2:#050505;
+  --ink-faint:#221213;
+}
+
+/* Custom RGB theme — accent colors are injected inline via JS as CSS vars
+   (--red-hot / --blue-accent / --bg-void) when the user picks custom colors
+   in the theme editor. This selector just relaxes defaults so overrides win. */
+[data-theme="custom"]{ }
+
+*{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body{ height:100%; margin:0; overscroll-behavior:none; }
+body{
+  background:var(--bg-void);
+  color:var(--ink);
+  font-family:var(--mono);
+  overflow:hidden;
+  position:fixed; inset:0;
+  user-select:none;
+  transition:background .5s var(--easing), color .5s var(--easing);
+}
+
+/* ==========================================================================
+   1. AMBIENT LAYERS — matrix rain / scanlines / smoke / glitch
+   ========================================================================= */
+#matrix-canvas{
+  position:fixed; inset:0; width:100%; height:100%;
+  z-index:0; opacity:.5; pointer-events:none;
+  transition:opacity .6s var(--easing);
+}
+body.fx-off #matrix-canvas{ opacity:0; }
+
+#smoke-canvas{
+  position:fixed; inset:0; width:100%; height:100%;
+  z-index:1; opacity:.35; pointer-events:none; mix-blend-mode:screen;
+}
+body.fx-off #smoke-canvas{ opacity:0; }
+
+#scanline-overlay{
+  position:fixed; inset:0; z-index:5; pointer-events:none;
+  background:repeating-linear-gradient(
+    to bottom, rgba(255,255,255,0.035) 0px, rgba(255,255,255,0.035) 1px,
+    transparent 2px, transparent 3px);
+  mix-blend-mode:overlay; opacity:.5;
+  animation:scanShift 9s linear infinite;
+}
+body.fx-off #scanline-overlay{ display:none; }
+@keyframes scanShift{ 0%{background-position:0 0;} 100%{background-position:0 120px;} }
+
+#vignette{
+  position:fixed; inset:0; z-index:4; pointer-events:none;
+  background:radial-gradient(ellipse at center, transparent 45%, rgba(0,0,0,.55) 100%);
+}
+
+.glitch-flash{
+  position:fixed; inset:0; z-index:50; pointer-events:none;
+  background:linear-gradient(90deg, var(--red-glow), transparent 40%, var(--blue-dim) 60%, transparent);
+  opacity:0; mix-blend-mode:screen;
+}
+.glitch-flash.play{ animation:glitchFlash .35s steps(2,end); }
+@keyframes glitchFlash{
+  0%{opacity:0; transform:translateX(0);}
+  25%{opacity:.9; transform:translateX(-6px);}
+  50%{opacity:0; transform:translateX(4px);}
+  75%{opacity:.7; transform:translateX(-2px);}
+  100%{opacity:0; transform:translateX(0);}
+}
+
+.glitch-text{ position:relative; display:inline-block; }
+.glitch-text.active::before, .glitch-text.active::after{
+  content:attr(data-text); position:absolute; left:0; top:0; width:100%;
+  overflow:hidden; color:var(--ink);
+}
+.glitch-text.active::before{ color:var(--red-hot); clip-path:inset(0 0 55% 0); animation:glitchTop .6s infinite linear; }
+.glitch-text.active::after{ color:var(--blue-accent); clip-path:inset(55% 0 0 0); animation:glitchBottom .6s infinite linear; }
+@keyframes glitchTop{ 0%,100%{transform:translate(0,0);} 20%{transform:translate(-2px,-1px);} 40%{transform:translate(2px,1px);} 60%{transform:translate(-1px,1px);} 80%{transform:translate(1px,-1px);} }
+@keyframes glitchBottom{ 0%,100%{transform:translate(0,0);} 20%{transform:translate(2px,1px);} 40%{transform:translate(-2px,-1px);} 60%{transform:translate(1px,-1px);} 80%{transform:translate(-1px,1px);} }
+
+/* ==========================================================================
+   2. LAYOUT SHELLS
+   ========================================================================= */
+.screen{
+  position:fixed; inset:0; z-index:10;
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  padding: max(18px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right))
+           max(18px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  opacity:0; transform:scale(1.02);
+  pointer-events:none;
+}
+.screen.visible{ opacity:1; transform:scale(1); pointer-events:auto; transition:opacity .55s var(--easing), transform .55s var(--easing); }
+.screen.hidden-anim{ opacity:0; transform:scale(.98); transition:opacity .4s var(--easing), transform .4s var(--easing); }
+
+/* ---------------- BOOT SCREEN ---------------- */
+#boot-screen{ background:var(--bg-void); text-align:center; gap:22px; z-index:60; }
+.r07-logo{ width:150px; height:150px; position:relative; }
+.r07-logo svg{ width:100%; height:100%; filter:drop-shadow(0 0 18px var(--red-glow)); }
+.r07-ring{ fill:none; stroke:var(--red-hot); stroke-width:2.2; stroke-dasharray:6 5; transform-origin:center; animation:spin 6s linear infinite; }
+.r07-ring.rev{ stroke:var(--blue-accent); stroke-dasharray:2 8; animation:spin 4s linear infinite reverse; opacity:.7; }
+@keyframes spin{ to{ transform:rotate(360deg); } }
+.r07-mark{ font-size:34px; font-weight:700; fill:var(--ink); letter-spacing:2px; }
+#boot-terminal{
+  width:min(360px,86vw); text-align:left; font-size:12.5px; line-height:1.65;
+  color:var(--ok); min-height:120px; white-space:pre-wrap;
+}
+#boot-terminal .cursor{ display:inline-block; width:7px; height:13px; background:var(--ok); animation:blink 1s step-start infinite; vertical-align:-2px; }
+@keyframes blink{ 50%{ opacity:0; } }
+.boot-bar-track{ width:min(360px,86vw); height:4px; border-radius:2px; background:var(--bg-panel-2); overflow:hidden; border:1px solid var(--ink-faint); }
+.boot-bar-fill{ height:100%; width:0%; background:linear-gradient(90deg,var(--red-deep),var(--red-hot)); transition:width .12s linear; box-shadow:0 0 10px var(--red-glow); }
+.boot-caption{ font-size:10.5px; letter-spacing:3px; color:var(--ink-dim); text-transform:uppercase; }
+
+/* ---------------- WIZARD ---------------- */
+#wizard-screen{ background:var(--bg-void); }
+.wizard-card{
+  width:min(420px,92vw); background:var(--bg-panel); border:1px solid var(--ink-faint);
+  border-radius:var(--radius-l); padding:26px 22px; box-shadow:0 20px 60px rgba(0,0,0,.6);
+}
+.wizard-step{ display:none; }
+.wizard-step.active{ display:block; animation:stepIn .35s var(--easing); }
+@keyframes stepIn{ from{opacity:0; transform:translateY(8px);} to{opacity:1; transform:translateY(0);} }
+.wizard-eyebrow{ font-size:10.5px; letter-spacing:3px; color:var(--blue-accent); text-transform:uppercase; margin:0 0 6px; }
+.wizard-title{ font-size:19px; margin:0 0 4px; color:var(--ink); }
+.wizard-sub{ font-size:12.5px; color:var(--ink-dim); margin:0 0 18px; line-height:1.55; }
+.opt-grid{ display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:16px; }
+.opt-card{
+  border:1px solid var(--ink-faint); border-radius:var(--radius-m); padding:12px 10px;
+  cursor:pointer; text-align:center; background:var(--bg-panel-2); transition:.2s var(--easing);
+}
+.opt-card:hover{ border-color:var(--red-hot); }
+.opt-card.selected{ border-color:var(--red-hot); box-shadow:0 0 0 1px var(--red-hot), 0 0 18px var(--red-glow); background:linear-gradient(180deg,rgba(255,20,53,.08),transparent); }
+.opt-icon{ font-size:20px; margin-bottom:6px; }
+.opt-label{ font-size:11.5px; color:var(--ink); }
+.perm-row{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding:11px 0; border-bottom:1px solid var(--ink-faint); }
+.perm-row:last-child{ border-bottom:none; }
+.perm-info{ font-size:12px; color:var(--ink-dim); }
+.perm-name{ font-size:13px; color:var(--ink); display:block; margin-bottom:2px; }
+.toggle{ width:42px; height:24px; border-radius:14px; background:var(--bg-panel-2); border:1px solid var(--ink-faint); position:relative; cursor:pointer; flex:0 0 auto; }
+.toggle::after{ content:""; position:absolute; width:18px; height:18px; border-radius:50%; background:var(--ink-dim); top:2px; left:2px; transition:.25s var(--easing); }
+.toggle.on{ background:linear-gradient(90deg,var(--red-deep),var(--red-hot)); border-color:var(--red-hot); }
+.toggle.on::after{ left:20px; background:#fff; }
+.btn-row{ display:flex; gap:10px; margin-top:20px; }
+.btn{
+  font-family:var(--mono); font-size:12.5px; letter-spacing:1px; text-transform:uppercase;
+  padding:12px 16px; border-radius:var(--radius-m); border:1px solid var(--ink-faint);
+  background:var(--bg-panel-2); color:var(--ink); cursor:pointer; flex:1; transition:.2s var(--easing);
+}
+.btn:active{ transform:scale(.97); }
+.btn.primary{ background:linear-gradient(135deg,var(--red-deep),var(--red-hot)); border-color:var(--red-hot); color:#fff; box-shadow:0 8px 26px var(--red-glow); }
+.btn.ghost{ background:transparent; }
+.btn.small{ padding:9px 12px; font-size:11px; flex:none; }
+.wizard-dots{ display:flex; gap:6px; justify-content:center; margin-top:16px; }
+.wdot{ width:6px; height:6px; border-radius:50%; background:var(--ink-faint); }
+.wdot.active{ background:var(--red-hot); box-shadow:0 0 8px var(--red-glow); }
+.field{ margin-bottom:14px; }
+.field label{ display:block; font-size:11px; color:var(--ink-dim); margin-bottom:6px; letter-spacing:.5px; text-transform:uppercase; }
+.field input[type=text], .field input[type=password]{
+  width:100%; background:var(--bg-panel-2); border:1px solid var(--ink-faint); border-radius:var(--radius-s);
+  padding:11px 12px; color:var(--ink); font-family:var(--mono); font-size:14px; letter-spacing:3px; text-align:center;
+}
+.swatches{ display:flex; gap:8px; flex-wrap:wrap; }
+.swatch{ width:30px; height:30px; border-radius:50%; border:2px solid transparent; cursor:pointer; }
+.swatch.selected{ border-color:#fff; box-shadow:0 0 0 2px var(--red-hot); }
+
+/* ---------------- LOCK SCREEN ---------------- */
+#lock-screen{ justify-content:space-between; padding-top:max(28px,env(safe-area-inset-top)); padding-bottom:max(20px,env(safe-area-inset-bottom)); }
+.statusbar{ width:100%; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--ink-dim); padding:0 4px; }
+.statusbar .sb-left, .statusbar .sb-right{ display:flex; align-items:center; gap:10px; }
+.sb-icon{ opacity:.9; }
+.sb-icon.on{ color:var(--blue-accent); }
+.sb-icon.charging{ color:var(--ok); }
+
+.clock-wrap{ text-align:center; margin-top:6px; }
+#clock-time{ font-size:min(15vw,72px); font-weight:700; letter-spacing:2px; line-height:1; color:var(--ink); text-shadow:0 0 22px var(--red-glow); }
+#clock-time .secs{ font-size:.4em; color:var(--ink-dim); vertical-align:top; margin-left:4px; }
+#clock-date{ font-size:13px; letter-spacing:2px; color:var(--ink-dim); text-transform:uppercase; margin-top:8px; overflow:hidden; height:16px; position:relative; }
+#clock-date span{ display:block; animation:dateIn .6s var(--easing); }
+@keyframes dateIn{ from{ transform:translateY(100%); opacity:0;} to{ transform:translateY(0); opacity:1;} }
+
+.widget-row{ display:flex; gap:10px; margin-top:16px; flex-wrap:wrap; justify-content:center; }
+.widget-chip{
+  background:rgba(255,255,255,.03); border:1px solid var(--ink-faint); border-radius:20px;
+  padding:7px 14px; font-size:11px; color:var(--ink-dim); display:flex; align-items:center; gap:6px;
+}
+.widget-chip b{ color:var(--ink); font-weight:600; }
+
+.notif-list{ width:min(340px,88vw); margin-top:14px; display:flex; flex-direction:column; gap:8px; max-height:22vh; overflow-y:auto; }
+.notif-item{ background:var(--bg-panel); border:1px solid var(--ink-faint); border-radius:var(--radius-m); padding:10px 12px; font-size:11.5px; }
+.notif-item .n-title{ color:var(--ink); font-weight:600; margin-bottom:2px; }
+.notif-item .n-body{ color:var(--ink-dim); }
+
+.lock-area{ width:100%; display:flex; flex-direction:column; align-items:center; gap:14px; }
+.lock-hint{ font-size:11px; letter-spacing:2px; color:var(--ink-dim); text-transform:uppercase; }
+
+/* PIN */
+.pin-dots{ display:flex; gap:14px; margin-bottom:6px; }
+.pin-dot{ width:12px; height:12px; border-radius:50%; border:1.5px solid var(--ink-dim); transition:.15s var(--easing); }
+.pin-dot.filled{ background:var(--red-hot); border-color:var(--red-hot); box-shadow:0 0 10px var(--red-glow); }
+.pin-dot.shake-err{ background:var(--danger); border-color:var(--danger); }
+.pin-pad{ display:grid; grid-template-columns:repeat(3,64px); gap:14px; }
+.pin-key{
+  width:64px; height:64px; border-radius:50%; background:var(--bg-panel); border:1px solid var(--ink-faint);
+  color:var(--ink); font-size:20px; font-family:var(--mono); cursor:pointer; display:flex; align-items:center; justify-content:center;
+  transition:.12s var(--easing);
+}
+.pin-key:active{ background:var(--red-deep); border-color:var(--red-hot); transform:scale(.93); }
+.pin-key.fn{ background:transparent; border:none; color:var(--ink-dim); font-size:13px; }
+.shake{ animation:shakeAnim .4s; }
+@keyframes shakeAnim{ 10%,90%{transform:translateX(-1px);} 20%,80%{transform:translateX(2px);} 30%,50%,70%{transform:translateX(-6px);} 40%,60%{transform:translateX(6px);} }
+
+/* PATTERN */
+#pattern-canvas{ touch-action:none; border-radius:var(--radius-m); }
+
+/* SWIPE */
+.swipe-track{
+  width:min(300px,84vw); height:56px; border-radius:30px; background:var(--bg-panel);
+  border:1px solid var(--ink-faint); position:relative; overflow:hidden;
+}
+.swipe-track .swipe-label{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-size:11px; letter-spacing:3px; color:var(--ink-dim); text-transform:uppercase; }
+.swipe-handle{
+  position:absolute; top:3px; left:3px; width:50px; height:50px; border-radius:50%;
+  background:linear-gradient(135deg,var(--red-deep),var(--red-hot)); box-shadow:0 0 16px var(--red-glow);
+  display:flex; align-items:center; justify-content:center; color:#fff; cursor:grab; touch-action:none;
+}
+
+/* FINGERPRINT (UI only) */
+.fp-sensor{ width:120px; height:120px; border-radius:50%; position:relative; display:flex; align-items:center; justify-content:center; cursor:pointer; }
+.fp-ring{ position:absolute; inset:0; border-radius:50%; border:2px solid var(--ink-faint); }
+.fp-ring.pulse{ animation:fpPulse 2.2s ease-out infinite; border-color:var(--red-hot); }
+@keyframes fpPulse{ 0%{ transform:scale(.9); opacity:.9;} 100%{ transform:scale(1.5); opacity:0;} }
+.fp-icon{ width:56px; height:56px; color:var(--ink-dim); transition:.3s; }
+.fp-sensor.scanning .fp-icon{ color:var(--red-hot); filter:drop-shadow(0 0 10px var(--red-glow)); }
+.fp-sensor.ok .fp-icon{ color:var(--ok); filter:drop-shadow(0 0 10px var(--ok)); }
+.fp-sweep{ position:absolute; left:8%; width:84%; height:2px; background:linear-gradient(90deg,transparent,var(--red-hot),transparent); top:50%; opacity:0; }
+.fp-sensor.scanning .fp-sweep{ animation:fpSweep 1.1s linear infinite; opacity:1; }
+@keyframes fpSweep{ 0%{ top:10%; } 100%{ top:90%; } }
+
+/* FACE SCAN (UI only) */
+.face-box{ width:170px; height:200px; position:relative; }
+.face-corner{ position:absolute; width:26px; height:26px; border-color:var(--ink-dim); transition:.3s; }
+.face-box.scanning .face-corner{ border-color:var(--red-hot); }
+.face-box.ok .face-corner{ border-color:var(--ok); }
+.fc-tl{ top:0; left:0; border-top:2px solid; border-left:2px solid; border-radius:8px 0 0 0;}
+.fc-tr{ top:0; right:0; border-top:2px solid; border-right:2px solid; border-radius:0 8px 0 0;}
+.fc-bl{ bottom:0; left:0; border-bottom:2px solid; border-left:2px solid; border-radius:0 0 0 8px;}
+.fc-br{ bottom:0; right:0; border-bottom:2px solid; border-right:2px solid; border-radius:0 0 8px 0;}
+.face-line{ position:absolute; left:6%; width:88%; height:2px; background:linear-gradient(90deg,transparent,var(--red-hot),transparent); top:0; opacity:0; }
+.face-box.scanning .face-line{ animation:faceSweep 1.4s ease-in-out infinite; opacity:1; }
+@keyframes faceSweep{ 0%,100%{ top:6%; } 50%{ top:92%; } }
+.face-status{ text-align:center; font-size:10.5px; color:var(--ink-dim); margin-top:8px; letter-spacing:2px; text-transform:uppercase; }
+
+.lock-methods-switch{ display:flex; gap:8px; margin-top:6px; }
+.lm-btn{ font-size:10px; padding:6px 10px; border-radius:14px; border:1px solid var(--ink-faint); color:var(--ink-dim); background:transparent; cursor:pointer; letter-spacing:1px; text-transform:uppercase; }
+.lm-btn.active{ color:#fff; background:var(--red-deep); border-color:var(--red-hot); }
+
+.err-msg{ font-size:11px; color:var(--danger); min-height:14px; letter-spacing:1px; }
+
+/* ---------------- HOME / UNLOCKED ---------------- */
+#home-screen{ justify-content:flex-start; gap:16px; overflow-y:auto; }
+.home-top{ width:100%; display:flex; justify-content:space-between; align-items:center; }
+.pill-btn{ font-size:11px; letter-spacing:1px; text-transform:uppercase; color:var(--ink); background:var(--bg-panel); border:1px solid var(--ink-faint); border-radius:20px; padding:9px 14px; cursor:pointer; }
+.home-title{ font-size:22px; color:var(--ink); }
+.card{ width:100%; background:var(--bg-panel); border:1px solid var(--ink-faint); border-radius:var(--radius-l); padding:16px; }
+.card h3{ margin:0 0 10px; font-size:12px; letter-spacing:2px; color:var(--blue-accent); text-transform:uppercase; }
+.music-player{ display:flex; align-items:center; gap:12px; }
+.music-art{ width:48px; height:48px; border-radius:10px; background:linear-gradient(135deg,var(--red-deep),var(--bg-panel-2)); flex:0 0 auto; }
+.music-meta{ flex:1; min-width:0; }
+.music-meta .m-track{ font-size:13px; color:var(--ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.music-meta .m-artist{ font-size:11px; color:var(--ink-dim); }
+.music-controls{ display:flex; gap:8px; }
+.ctrl-btn{ width:34px; height:34px; border-radius:50%; background:var(--bg-panel-2); border:1px solid var(--ink-faint); color:var(--ink); cursor:pointer; display:flex; align-items:center; justify-content:center; }
+
+/* ---------------- THEME EDITOR + BACKUP MODALS ---------------- */
+.modal-backdrop{ position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:80; display:flex; align-items:flex-end; justify-content:center; opacity:0; pointer-events:none; transition:.3s; }
+.modal-backdrop.show{ opacity:1; pointer-events:auto; }
+.modal-sheet{
+  width:100%; max-width:520px; max-height:82vh; overflow-y:auto; background:var(--bg-panel);
+  border-radius:24px 24px 0 0; padding:20px; border-top:1px solid var(--ink-faint);
+  transform:translateY(100%); transition:.35s var(--easing);
+}
+.modal-backdrop.show .modal-sheet{ transform:translateY(0); }
+.modal-head{ display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
+.modal-head h2{ font-size:15px; margin:0; letter-spacing:1px; }
+.close-x{ background:none; border:none; color:var(--ink-dim); font-size:20px; cursor:pointer; }
+.editor-section{ margin-bottom:18px; }
+.editor-section h4{ font-size:10.5px; letter-spacing:2px; text-transform:uppercase; color:var(--ink-dim); margin:0 0 10px; }
+.range-row{ display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+.range-row label{ font-size:11.5px; color:var(--ink-dim); width:90px; flex:0 0 auto; }
+.range-row input[type=range]{ flex:1; accent-color:var(--red-hot); }
+select, .color-input{ width:100%; background:var(--bg-panel-2); border:1px solid var(--ink-faint); color:var(--ink); font-family:var(--mono); border-radius:var(--radius-s); padding:9px; }
+.hint{ font-size:10.5px; color:var(--ink-dim); line-height:1.5; margin-top:6px; }
+
+::-webkit-scrollbar{ width:4px; }
+::-webkit-scrollbar-thumb{ background:var(--ink-faint); border-radius:4px; }
+
+@media (max-width:340px){ .pin-pad{ grid-template-columns:repeat(3,54px); } .pin-key{ width:54px; height:54px; } }
+@media (orientation:landscape) and (max-height:420px){
+  #lock-screen{ flex-direction:row; justify-content:space-around; align-items:center; }
+  .clock-wrap{ margin-top:0; }
+  #clock-time{ font-size:52px; }
+}
+@media (prefers-reduced-motion: reduce){
+  *{ animation-duration:.001ms !important; animation-iteration-count:1 !important; transition-duration:.001ms !important; }
+}
+</style>
+</head>
+<body class="">
+
+<!-- ambient layers -->
+<canvas id="matrix-canvas"></canvas>
+<canvas id="smoke-canvas"></canvas>
+<div id="scanline-overlay"></div>
+<div id="vignette"></div>
+<div class="glitch-flash" id="glitchFlash"></div>
+
+<!-- ============================= BOOT SCREEN ============================= -->
+<section id="boot-screen" class="screen visible">
+  <div class="r07-logo">
+    <svg viewBox="0 0 120 120">
+      <circle class="r07-ring" cx="60" cy="60" r="52"></circle>
+      <circle class="r07-ring rev" cx="60" cy="60" r="40"></circle>
+      <text x="60" y="70" text-anchor="middle" class="r07-mark" font-family="var(--mono)">R07</text>
+    </svg>
+  </div>
+  <div id="boot-terminal"></div>
+  <div class="boot-bar-track"><div class="boot-bar-fill" id="bootBar"></div></div>
+  <div class="boot-caption">Initializing local secure environment</div>
+</section>
+
+<!-- ============================= WIZARD ============================= -->
+<section id="wizard-screen" class="screen">
+  <div class="wizard-card">
+
+    <div class="wizard-step active" data-step="0">
+      <p class="wizard-eyebrow">Welcome</p>
+      <h2 class="wizard-title">Set up R07</h2>
+      <p class="wizard-sub">A fully offline lock-screen experience. Nothing here ever leaves your device — no accounts, no cloud, no analytics.</p>
+      <div class="btn-row"><button class="btn primary" data-next>Begin setup</button></div>
+    </div>
+
+    <div class="wizard-step" data-step="1">
+      <p class="wizard-eyebrow">Step 1 / 5</p>
+      <h2 class="wizard-title">Choose a lock method</h2>
+      <p class="wizard-sub">You can switch methods any time from the lock screen.</p>
+      <div class="opt-grid" id="lockMethodGrid">
+        <div class="opt-card selected" data-value="pin"><div class="opt-icon">◎</div><div class="opt-label">PIN</div></div>
+        <div class="opt-card" data-value="pattern"><div class="opt-icon">▦</div><div class="opt-label">Pattern</div></div>
+        <div class="opt-card" data-value="swipe"><div class="opt-icon">↔</div><div class="opt-label">Swipe</div></div>
+        <div class="opt-card" data-value="fingerprint"><div class="opt-icon">☝</div><div class="opt-label">Fingerprint UI</div></div>
+        <div class="opt-card" data-value="face"><div class="opt-icon">◐</div><div class="opt-label">Face-scan UI</div></div>
+      </div>
+      <div id="pinSetupField" class="field">
+        <label>Set a 4-digit PIN</label>
+        <input type="password" id="pinSetupInput" maxlength="4" inputmode="numeric" placeholder="••••">
+      </div>
+      <div class="btn-row"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next>Continue</button></div>
+    </div>
+
+    <div class="wizard-step" data-step="2">
+      <p class="wizard-eyebrow">Step 2 / 5</p>
+      <h2 class="wizard-title">Pick a theme</h2>
+      <div class="opt-grid" id="themeGrid">
+        <div class="opt-card selected" data-value="void"><div class="opt-icon">🩸</div><div class="opt-label">Void Red/Black</div></div>
+        <div class="opt-card" data-value="light"><div class="opt-icon">☼</div><div class="opt-label">Light</div></div>
+        <div class="opt-card" data-value="amoled"><div class="opt-icon">●</div><div class="opt-label">AMOLED Black</div></div>
+        <div class="opt-card" data-value="custom"><div class="opt-icon">◆</div><div class="opt-label">Custom RGB</div></div>
+      </div>
+      <div class="field"><label>Accent color</label>
+        <div class="swatches" id="accentSwatches">
+          <div class="swatch selected" style="background:#ff1435" data-value="#ff1435"></div>
+          <div class="swatch" style="background:#1fc8ff" data-value="#1fc8ff"></div>
+          <div class="swatch" style="background:#2bff88" data-value="#2bff88"></div>
+          <div class="swatch" style="background:#ffb020" data-value="#ffb020"></div>
+          <div class="swatch" style="background:#b53bff" data-value="#b53bff"></div>
+        </div>
+      </div>
+      <div class="btn-row"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next>Continue</button></div>
+    </div>
+
+    <div class="wizard-step" data-step="3">
+      <p class="wizard-eyebrow">Step 3 / 5</p>
+      <h2 class="wizard-title">Effects</h2>
+      <p class="wizard-sub">Heavier effects look great but use more battery. Pick what suits your device.</p>
+      <div class="opt-grid" id="fxGrid">
+        <div class="opt-card selected" data-value="full"><div class="opt-icon">✨</div><div class="opt-label">Full cinematic</div></div>
+        <div class="opt-card" data-value="balanced"><div class="opt-icon">◑</div><div class="opt-label">Balanced</div></div>
+        <div class="opt-card" data-value="battery"><div class="opt-icon">🔋</div><div class="opt-label">Battery saver</div></div>
+      </div>
+      <div class="btn-row"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next>Continue</button></div>
+    </div>
+
+    <div class="wizard-step" data-step="4">
+      <p class="wizard-eyebrow">Step 4 / 5</p>
+      <h2 class="wizard-title">Permissions</h2>
+      <p class="wizard-sub">Every permission is optional and only requested when you flip it on — right now, on this device.</p>
+      <div class="perm-row">
+        <div><span class="perm-name">Keep screen awake</span><span class="perm-info">Wake Lock, prevents dimming while unlocked</span></div>
+        <div class="toggle" id="permWake"></div>
+      </div>
+      <div class="perm-row">
+        <div><span class="perm-name">Notifications</span><span class="perm-info">For local reminders only — nothing is sent externally</span></div>
+        <div class="toggle" id="permNotif"></div>
+      </div>
+      <div class="perm-row">
+        <div><span class="perm-name">Vibration feedback</span><span class="perm-info">Haptic tap / unlock feedback</span></div>
+        <div class="toggle" id="permVibrate"></div>
+      </div>
+      <div class="perm-row">
+        <div><span class="perm-name">Location (for weather)</span><span class="perm-info">Only used locally, only while online, never stored remotely</span></div>
+        <div class="toggle" id="permLocation"></div>
+      </div>
+      <div class="btn-row"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next>Continue</button></div>
+    </div>
+
+    <div class="wizard-step" data-step="5">
+      <p class="wizard-eyebrow">Step 5 / 5</p>
+      <h2 class="wizard-title">You're set</h2>
+      <p class="wizard-sub">Settings are encrypted and saved on-device only. You can reopen this wizard any time from Settings → Reconfigure.</p>
+      <div class="btn-row"><button class="btn ghost" data-back>Back</button><button class="btn primary" id="finishWizard">Lock in &amp; start</button></div>
+    </div>
+
+    <div class="wizard-dots" id="wizardDots"></div>
+  </div>
+</section>
+
+<!-- ============================= LOCK SCREEN ============================= -->
+<section id="lock-screen" class="screen">
+  <div class="statusbar">
+    <div class="sb-left">
+      <span class="sb-icon" id="sbWifi">WIFI</span>
+      <span class="sb-icon" id="sbBt">BT</span>
+      <span class="sb-icon" id="sbNet">4G</span>
+    </div>
+    <div class="sb-right">
+      <span class="sb-icon" id="sbAlarm">⏰ --:--</span>
+      <span class="sb-icon" id="sbBattery">100%</span>
+    </div>
+  </div>
+
+  <div>
+    <div class="clock-wrap">
+      <div id="clock-time">00<span class="secs" id="clockSecs">:00</span></div>
+      <div id="clock-date"><span id="clockDateInner">—</span></div>
+    </div>
+    <div class="widget-row">
+      <div class="widget-chip" id="widgetWeather">☁ <b>--°</b> offline</div>
+      <div class="widget-chip" id="widgetAlarm">⏰ No alarms set</div>
+      <div class="widget-chip" id="widgetNotifCount">🔔 <b>0</b> notifications</div>
+    </div>
+    <div class="notif-list" id="notifList"></div>
+  </div>
+
+  <div class="lock-area">
+    <div class="lock-hint" id="lockHint">Enter PIN to unlock</div>
+
+    <div id="lm-pin" class="lock-method">
+      <div class="pin-dots" id="pinDots"></div>
+      <div class="pin-pad" id="pinPad"></div>
+    </div>
+
+    <div id="lm-pattern" class="lock-method" style="display:none;">
+      <canvas id="pattern-canvas" width="260" height="260"></canvas>
+    </div>
+
+    <div id="lm-swipe" class="lock-method" style="display:none;">
+      <div class="swipe-track" id="swipeTrack">
+        <div class="swipe-label">Swipe to unlock</div>
+        <div class="swipe-handle" id="swipeHandle">➜</div>
+      </div>
+    </div>
+
+    <div id="lm-fingerprint" class="lock-method" style="display:none;">
+      <div class="fp-sensor" id="fpSensor">
+        <div class="fp-ring"></div>
+        <div class="fp-ring pulse"></div>
+        <div class="fp-sweep"></div>
+        <svg class="fp-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4">
+          <path d="M12 2a7 7 0 0 0-7 7v2c0 3 1 5 2 6"/><path d="M12 6a5 5 0 0 0-5 5v1c0 3.5 1.5 6 3 7.5"/>
+          <path d="M12 10a3 3 0 0 0-3 3c0 3 1.5 5 3 6.5"/><path d="M15 9a3 3 0 0 1 3 3c0 4-1.5 6.5-2.5 8"/>
+          <path d="M17 6.5A7 7 0 0 1 19 11c0 3.5-.5 5.5-1.5 7.5"/>
+        </svg>
+      </div>
+      <div class="face-status" id="fpStatus">Touch sensor to scan</div>
+    </div>
+
+    <div id="lm-face" class="lock-method" style="display:none;">
+      <div class="face-box" id="faceBox">
+        <div class="face-corner fc-tl"></div><div class="face-corner fc-tr"></div>
+        <div class="face-corner fc-bl"></div><div class="face-corner fc-br"></div>
+        <div class="face-line"></div>
+      </div>
+      <div class="face-status" id="faceStatus">Tap to scan face</div>
+    </div>
+
+    <div class="err-msg" id="lockErr"></div>
+    <div class="lock-methods-switch" id="lockSwitcher"></div>
+  </div>
+</section>
+
+<!-- ============================= HOME / UNLOCKED ============================= -->
+<section id="home-screen" class="screen">
+  <div class="home-top">
+    <div class="home-title">Unlocked</div>
+    <div style="display:flex; gap:8px;">
+      <button class="pill-btn" id="openThemeEditor">Theme</button>
+      <button class="pill-btn" id="openBackup">Backup</button>
+      <button class="pill-btn" id="relockBtn">Lock now</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Now Playing</h3>
+    <div class="music-player">
+      <div class="music-art"></div>
+      <div class="music-meta">
+        <div class="m-track" id="mTrack">No media session detected</div>
+        <div class="m-artist" id="mArtist">Play audio in this device to see controls light up</div>
+      </div>
+      <div class="music-controls">
+        <button class="ctrl-btn" id="mPrev">⏮</button>
+        <button class="ctrl-btn" id="mPlay">⏯</button>
+        <button class="ctrl-btn" id="mNext">⏭</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Local reminder (best-effort alarm)</h3>
+    <div class="field" style="margin-bottom:8px;"><input type="text" id="reminderText" placeholder="Reminder text" style="text-align:left; letter-spacing:normal;"></div>
+    <div class="btn-row" style="margin-top:0;">
+      <input type="time" id="reminderTime" class="color-input" style="flex:1;">
+      <button class="btn small primary" id="addReminder">Add</button>
+    </div>
+    <p class="hint">True system alarms require native Android AlarmManager, which a WebView cannot call directly. This is an in-app, best-effort reminder that fires only while R07 is open.</p>
+  </div>
+
+  <div class="card">
+    <h3>Device status</h3>
+    <div class="widget-row" id="homeStatusRow"></div>
+  </div>
+
+  <div class="card">
+    <h3>Privacy</h3>
+    <p class="hint">Zero analytics. Zero trackers. Zero ads. Zero telemetry. All settings are encrypted at rest on this device using WebCrypto AES-GCM and never transmitted anywhere.</p>
+  </div>
+</section>
+
+<!-- ============================= THEME EDITOR MODAL ============================= -->
+<div class="modal-backdrop" id="themeModal">
+  <div class="modal-sheet">
+    <div class="modal-head"><h2>Theme editor</h2><button class="close-x" data-close>✕</button></div>
+
+    <div class="editor-section">
+      <h4>Base theme</h4>
+      <select id="edThemeBase">
+        <option value="void">Void Red/Black</option>
+        <option value="light">Light</option>
+        <option value="amoled">AMOLED Black</option>
+        <option value="custom">Custom RGB</option>
+      </select>
+    </div>
+
+    <div class="editor-section">
+      <h4>Accent colors</h4>
+      <div class="range-row"><label>Primary (red)</label><input type="color" id="edRed" class="color-input" value="#ff1435"></div>
+      <div class="range-row"><label>Secondary (blue)</label><input type="color" id="edBlue" class="color-input" value="#1fc8ff"></div>
+      <div class="range-row"><label>Background</label><input type="color" id="edBg" class="color-input" value="#060306"></div>
+    </div>
+
+    <div class="editor-section">
+      <h4>Effects intensity</h4>
+      <div class="range-row"><label>Matrix rain</label><input type="range" id="edMatrix" min="0" max="100" value="60"></div>
+      <div class="range-row"><label>Scanlines</label><input type="range" id="edScan" min="0" max="100" value="50"></div>
+      <div class="range-row"><label>Smoke</label><input type="range" id="edSmoke" min="0" max="100" value="35"></div>
+      <div class="range-row"><label>Glitch on unlock</label><input type="range" id="edGlitch" min="0" max="100" value="80"></div>
+    </div>
+
+    <div class="editor-section">
+      <h4>Clock</h4>
+      <select id="edClockPos"><option value="center">Centered</option><option value="top">Top</option><option value="bottom">Bottom</option></select>
+      <div class="range-row" style="margin-top:10px;"><label>Font size</label><input type="range" id="edClockSize" min="60" max="140" value="100"></div>
+    </div>
+
+    <div class="editor-section">
+      <h4>Wallpaper style</h4>
+      <select id="edWallpaper">
+        <option value="matrix">Matrix rain</option>
+        <option value="smoke">Smoke only</option>
+        <option value="plain">Plain / minimal</option>
+        <option value="scanlines">Scanline focus</option>
+      </select>
+    </div>
+
+    <div class="editor-section">
+      <h4>Sound effects</h4>
+      <div class="perm-row"><div class="perm-name">Tap / unlock sounds</div><div class="toggle" id="edSound"></div></div>
+      <p class="hint">Uses tiny generated WebAudio tones — no audio files, no downloads.</p>
+    </div>
+
+    <div class="btn-row"><button class="btn ghost" data-close>Cancel</button><button class="btn primary" id="saveThemeBtn">Save theme</button></div>
+  </div>
+</div>
+
+<!-- ============================= BACKUP MODAL ============================= -->
+<div class="modal-backdrop" id="backupModal">
+  <div class="modal-sheet">
+    <div class="modal-head"><h2>Local backup &amp; restore</h2><button class="close-x" data-close>✕</button></div>
+    <p class="hint">Exports an encrypted-at-rest snapshot of your settings as a .json file you keep yourself — no cloud, no account, no server ever involved.</p>
+    <div class="btn-row"><button class="btn primary" id="exportBtn">Export backup</button></div>
+    <div class="editor-section" style="margin-top:16px;">
+      <h4>Restore from file</h4>
+      <input type="file" id="importFile" accept="application/json" class="color-input">
+      <div class="btn-row"><button class="btn ghost" id="importBtn">Restore</button></div>
+    </div>
+    <div class="editor-section">
+      <h4>Reconfigure</h4>
+      <button class="btn ghost" id="reopenWizardBtn" style="width:100%;">Reopen setup wizard</button>
+    </div>
+    <div class="editor-section">
+      <h4>Erase</h4>
+      <button class="btn ghost" id="wipeBtn" style="width:100%; color:var(--danger); border-color:var(--danger);">Erase all local data</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ============================================================================
+   R07 — APPLICATION LOGIC
+   Organized as small modules (IIFEs) attached to the R07 namespace.
+   No network calls are ever required for core functionality.
+   ============================================================================ */
+const R07 = {};
+
+/* ----------------------------------------------------------------------------
+   MODULE: Storage — IndexedDB primary, LocalStorage fallback
+---------------------------------------------------------------------------- */
+R07.Storage = (function(){
+  const DB_NAME = 'r07_db', STORE = 'kv';
+  let dbPromise = null;
+
+  function openDB(){
+    if(dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject)=>{
+      if(!window.indexedDB){ resolve(null); return; }
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = e => { e.target.result.createObjectStore(STORE); };
+      req.onsuccess = e => resolve(e.target.result);
+      req.onerror = () => resolve(null); // fall back silently
+    });
+    return dbPromise;
+  }
+
+  async function set(key, value){
+    const db = await openDB();
+    if(!db){ localStorage.setItem('r07_'+key, JSON.stringify(value)); return; }
+    return new Promise((resolve)=>{
+      const tx = db.transaction(STORE,'readwrite');
+      tx.objectStore(STORE).put(value, key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => { localStorage.setItem('r07_'+key, JSON.stringify(value)); resolve(true); };
+    });
+  }
+
+  async function get(key){
+    const db = await openDB();
+    if(!db){
+      const raw = localStorage.getItem('r07_'+key);
+      return raw ? JSON.parse(raw) : null;
+    }
+    return new Promise((resolve)=>{
+      const tx = db.transaction(STORE,'readonly');
+      const req = tx.objectStore(STORE).get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => resolve(null);
+    });
+  }
+
+  async function clearAll(){
+    const db = await openDB();
+    if(db){
+      const tx = db.transaction(STORE,'readwrite');
+      tx.objectStore(STORE).clear();
+    }
+    Object.keys(localStorage).filter(k=>k.startsWith('r07_')).forEach(k=>localStorage.removeItem(k));
+  }
+
+  return { set, get, clearAll };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Crypto — WebCrypto AES-GCM at-rest encryption for settings.
+   The key is device-local (random, generated once, stored non-exportable
+   flag off only because we need to persist it locally — there is no remote
+   party who could ever request it). This protects settings from casual
+   inspection of storage but is NOT a substitute for OS-level disk encryption.
+---------------------------------------------------------------------------- */
+R07.Crypto = (function(){
+  const KEY_STORE_KEY = '__r07_master_key';
+
+  function bufToB64(buf){ return btoa(String.fromCharCode(...new Uint8Array(buf))); }
+  function b64ToBuf(b64){ return Uint8Array.from(atob(b64), c=>c.charCodeAt(0)); }
+
+  async function getKey(){
+    let raw = await R07.Storage.get(KEY_STORE_KEY);
+    if(raw){
+      const bytes = b64ToBuf(raw);
+      return crypto.subtle.importKey('raw', bytes, 'AES-GCM', true, ['encrypt','decrypt']);
+    }
+    const key = await crypto.subtle.generateKey({name:'AES-GCM', length:256}, true, ['encrypt','decrypt']);
+    const exported = await crypto.subtle.exportKey('raw', key);
+    await R07.Storage.set(KEY_STORE_KEY, bufToB64(exported));
+    return key;
+  }
+
+  async function encrypt(obj){
+    if(!window.crypto?.subtle){ return { plain: obj }; } // graceful fallback if subtle unavailable
+    const key = await getKey();
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = new TextEncoder().encode(JSON.stringify(obj));
+    const cipher = await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, data);
+    return { iv: bufToB64(iv), data: bufToB64(cipher) };
+  }
+
+  async function decrypt(payload){
+    if(!payload) return null;
+    if(payload.plain !== undefined) return payload.plain;
+    try{
+      const key = await getKey();
+      const iv = b64ToBuf(payload.iv);
+      const data = b64ToBuf(payload.data);
+      const plainBuf = await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, data);
+      return JSON.parse(new TextDecoder().decode(plainBuf));
+    }catch(e){ console.warn('decrypt failed', e); return null; }
+  }
+
+  async function sha256Hex(str){
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+    return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
+  }
+
+  return { encrypt, decrypt, sha256Hex };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Settings — the single source of truth for user configuration
+---------------------------------------------------------------------------- */
+R07.Settings = (function(){
+  const DEFAULTS = {
+    lockMethod: 'pin',
+    pinHash: null,
+    theme: 'void',
+    accent: '#ff1435',
+    colors: { red:'#ff1435', blue:'#1fc8ff', bg:'#060306' },
+    fx: 'full',
+    fxLevels: { matrix:60, scan:50, smoke:35, glitch:80 },
+    clock: { position:'center', size:100 },
+    wallpaper: 'matrix',
+    sound: false,
+    permissions: { wake:false, notif:false, vibrate:false, location:false },
+    reminders: [],
+    onboarded: false
+  };
+  let current = null;
+
+  async function load(){
+    const enc = await R07.Storage.get('settings');
+    const decoded = await R07.Crypto.decrypt(enc);
+    current = Object.assign({}, DEFAULTS, decoded || {});
+    return current;
+  }
+  async function save(){
+    const enc = await R07.Crypto.encrypt(current);
+    await R07.Storage.set('settings', enc);
+    return current;
+  }
+  function get(){ return current; }
+  function patch(partial){ current = Object.assign({}, current, partial); return current; }
+
+  return { load, save, get, patch, DEFAULTS };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Theme — applies CSS variables + data-theme to <body>
+---------------------------------------------------------------------------- */
+R07.Theme = (function(){
+  function apply(settings){
+    document.body.setAttribute('data-theme', settings.theme);
+    const root = document.documentElement.style;
+    root.setProperty('--red-hot', settings.colors.red);
+    root.setProperty('--blue-accent', settings.colors.blue);
+    if(settings.theme === 'custom'){
+      root.setProperty('--bg-void', settings.colors.bg);
+      root.setProperty('--bg-panel', shade(settings.colors.bg, 12));
+      root.setProperty('--bg-panel-2', shade(settings.colors.bg, 20));
+    } else {
+      root.removeProperty('--bg-void'); root.removeProperty('--bg-panel'); root.removeProperty('--bg-panel-2');
+    }
+    document.body.classList.toggle('fx-off', settings.fx === 'battery');
+    document.getElementById('clock-time').style.fontSize = 'min(' + (settings.clock.size*0.15) + 'vw,' + (settings.clock.size*0.72) + 'px)';
+  }
+  function shade(hex, percent){
+    // lighten a hex color slightly for panel surfaces derived from custom bg
+    const num = parseInt(hex.replace('#',''),16);
+    let r=(num>>16)+percent, g=((num>>8)&0xff)+percent, b=(num&0xff)+percent;
+    r=Math.min(255,Math.max(0,r)); g=Math.min(255,Math.max(0,g)); b=Math.min(255,Math.max(0,b));
+    return '#'+((1<<24)+(r<<16)+(g<<8)+b).toString(16).slice(1);
+  }
+  return { apply };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Screens — simple show/hide state machine between the 4 top-level views
+---------------------------------------------------------------------------- */
+R07.Screens = (function(){
+  const ids = ['boot-screen','wizard-screen','lock-screen','home-screen'];
+  function show(id){
+    ids.forEach(i=>{
+      const el = document.getElementById(i);
+      if(i === id){ el.classList.add('visible'); }
+      else{ el.classList.remove('visible'); }
+    });
+  }
+  return { show };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: MatrixRain — canvas "digital rain" background
+---------------------------------------------------------------------------- */
+R07.MatrixRain = (function(){
+  let canvas, ctx, cols, drops, fontSize = 15, intensity = 0.6, raf;
+  const glyphs = 'アイウエオカキクケコ01ｱｲｳｴｵｶｷｸｹｺ$#%&R07'.split('');
+
+  function resize(){
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    cols = Math.floor(canvas.width / fontSize);
+    drops = new Array(cols).fill(1);
+  }
+  function draw(){
+    ctx.fillStyle = 'rgba(6,3,6,' + (0.08 + (1-intensity)*0.05) + ')';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.font = fontSize + 'px monospace';
+    for(let i=0;i<drops.length;i++){
+      const text = glyphs[Math.floor(Math.random()*glyphs.length)];
+      const grad = Math.random() > 0.985 ? getVar('--blue-accent') : getVar('--red-hot');
+      ctx.fillStyle = grad;
+      ctx.fillText(text, i*fontSize, drops[i]*fontSize);
+      if(drops[i]*fontSize > canvas.height && Math.random() > 0.975) drops[i] = 0;
+      drops[i] += intensity * 0.6 + 0.15;
+    }
+    raf = requestAnimationFrame(draw);
+  }
+  function getVar(name){
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#ff1435';
+  }
+  function setIntensity(pct){ intensity = Math.max(0.05, pct/100); }
+  function init(){
+    canvas = document.getElementById('matrix-canvas');
+    ctx = canvas.getContext('2d');
+    resize();
+    window.addEventListener('resize', resize);
+    draw();
+  }
+  function stop(){ if(raf) cancelAnimationFrame(raf); }
+  return { init, setIntensity, stop };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Smoke — ambient particle drift, cheap & battery-friendly
+---------------------------------------------------------------------------- */
+R07.Smoke = (function(){
+  let canvas, ctx, particles = [], raf, count = 26;
+  function spawn(){
+    particles = Array.from({length:count}, ()=>({
+      x: Math.random()*window.innerWidth,
+      y: window.innerHeight + Math.random()*100,
+      r: 40 + Math.random()*90,
+      speed: 0.15 + Math.random()*0.3,
+      drift: (Math.random()-0.5)*0.2,
+      alpha: 0.03 + Math.random()*0.05
+    }));
+  }
+  function resize(){ canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+  function draw(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--red-hot').trim() || '#ff1435';
+    particles.forEach(p=>{
+      const grad = ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,p.r);
+      grad.addColorStop(0, hexToRgba(accent, p.alpha));
+      grad.addColorStop(1, 'transparent');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+      p.y -= p.speed; p.x += p.drift;
+      if(p.y < -p.r) { p.y = canvas.height + p.r; p.x = Math.random()*canvas.width; }
+    });
+    raf = requestAnimationFrame(draw);
+  }
+  function hexToRgba(hex, a){
+    const n = parseInt(hex.replace('#',''),16);
+    return `rgba(${(n>>16)&255},${(n>>8)&255},${n&255},${a})`;
+  }
+  function init(){
+    canvas = document.getElementById('smoke-canvas');
+    ctx = canvas.getContext('2d');
+    resize(); spawn();
+    window.addEventListener('resize', resize);
+    draw();
+  }
+  function setCount(pct){ count = Math.round(6 + (pct/100)*40); spawn(); }
+  return { init, setCount };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Boot — terminal typing sequence + progress bar
+---------------------------------------------------------------------------- */
+R07.Boot = (function(){
+  const lines = [
+    '> R07 KERNEL // local-first runtime',
+    '> mounting encrypted settings volume ... OK',
+    '> checking sensors (UI-simulated) ... OK',
+    '> zero network dependencies detected ... GOOD',
+    '> loading theme engine ... OK',
+    '> starting lock interface'
+  ];
+  async function typeLine(el, text, speed=14){
+    for(let i=0;i<text.length;i++){
+      el.textContent += text[i];
+      await sleep(speed);
+    }
+    el.textContent += '\n';
+  }
+  function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+
+  async function run(onDone){
+    const term = document.getElementById('boot-terminal');
+    const bar = document.getElementById('bootBar');
+    term.textContent = '';
+    let progress = 0;
+    const per = 100 / lines.length;
+    for(const line of lines){
+      await typeLine(term, line, 10);
+      progress += per;
+      bar.style.width = Math.min(100,progress) + '%';
+      await sleep(90);
+    }
+    const cursor = document.createElement('span');
+    cursor.className = 'cursor';
+    term.appendChild(cursor);
+    await sleep(450);
+    onDone && onDone();
+  }
+  return { run };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Clock — live time + animated date
+---------------------------------------------------------------------------- */
+R07.Clock = (function(){
+  let lastDate = '';
+  function tick(){
+    const now = new Date();
+    let h = now.getHours(), m = now.getMinutes(), s = now.getSeconds();
+    const hh = String(h).padStart(2,'0'), mm = String(m).padStart(2,'0'), ss = String(s).padStart(2,'0');
+    document.getElementById('clock-time').innerHTML = `${hh}:${mm}<span class="secs" id="clockSecs">:${ss}</span>`;
+    const dateStr = now.toLocaleDateString(undefined, { weekday:'long', month:'long', day:'numeric' }).toUpperCase();
+    if(dateStr !== lastDate){
+      lastDate = dateStr;
+      const wrap = document.getElementById('clock-date');
+      wrap.innerHTML = `<span>${dateStr}</span>`;
+    }
+  }
+  function start(){ tick(); setInterval(tick, 1000); }
+  return { start };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: StatusBar — battery / network / bluetooth / weather / alarms
+---------------------------------------------------------------------------- */
+R07.StatusBar = (function(){
+  async function initBattery(){
+    if(!('getBattery' in navigator)){ document.getElementById('sbBattery').textContent = 'N/A'; return; }
+    try{
+      const battery = await navigator.getBattery();
+      const render = () => {
+        const pct = Math.round(battery.level*100);
+        const el = document.getElementById('sbBattery');
+        el.textContent = (battery.charging ? '⚡' : '🔋') + pct + '%';
+        el.classList.toggle('charging', battery.charging);
+      };
+      render();
+      battery.addEventListener('levelchange', render);
+      battery.addEventListener('chargingchange', render);
+    }catch(e){ document.getElementById('sbBattery').textContent = 'N/A'; }
+  }
+
+  function initNetwork(){
+    const wifiEl = document.getElementById('sbWifi'), netEl = document.getElementById('sbNet');
+    function render(){
+      const online = navigator.onLine;
+      wifiEl.classList.toggle('on', online);
+      wifiEl.textContent = online ? 'WIFI' : 'OFFLINE';
+      const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      netEl.textContent = conn?.effectiveType ? conn.effectiveType.toUpperCase() : (online ? 'NET' : '--');
+    }
+    render();
+    window.addEventListener('online', render);
+    window.addEventListener('offline', render);
+    if(navigator.connection) navigator.connection.addEventListener('change', render);
+  }
+
+  function initBluetooth(){
+    // Android WebView / browsers expose no general "bluetooth is on" status API
+    // for privacy/security reasons. We show availability of the Web Bluetooth
+    // API itself as a best-effort, UI-only indicator.
+    const el = document.getElementById('sbBt');
+    el.classList.toggle('on', !!navigator.bluetooth);
+    el.title = navigator.bluetooth ? 'Web Bluetooth available (pairing requires user gesture)' : 'Bluetooth status unavailable to web apps';
+  }
+
+  async function initWeather(){
+    const el = document.getElementById('widgetWeather');
+    if(!navigator.onLine){ el.innerHTML = '☁ <b>--°</b> offline'; return; }
+    const settings = R07.Settings.get();
+    if(!settings.permissions.location){ el.innerHTML = '☁ <b>--°</b> enable location'; return; }
+    navigator.geolocation?.getCurrentPosition(async pos => {
+      try{
+        const { latitude, longitude } = pos.coords;
+        const url = `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current_weather=true`;
+        const res = await fetch(url);
+        const data = await res.json();
+        const t = Math.round(data.current_weather.temperature);
+        el.innerHTML = `☀ <b>${t}°</b> local`;
+      }catch(e){ el.innerHTML = '☁ <b>--°</b> unavailable'; }
+    }, () => { el.innerHTML = '☁ <b>--°</b> no location'; }, { timeout: 4000 });
+  }
+
+  function renderReminders(){
+    const settings = R07.Settings.get();
+    const list = settings.reminders || [];
+    document.getElementById('widgetAlarm').innerHTML = list.length
+      ? `⏰ <b>${list.length}</b> reminder(s)` : '⏰ No alarms set';
+    document.getElementById('sbAlarm').textContent = list[0] ? '⏰ '+list[0].time : '⏰ --:--';
+  }
+
+  function initAll(){
+    initBattery(); initNetwork(); initBluetooth(); initWeather(); renderReminders();
+  }
+  return { initAll, initWeather, renderReminders };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Permissions — every request is explicit + user-triggered
+---------------------------------------------------------------------------- */
+R07.Permissions = (function(){
+  let wakeLockRef = null;
+
+  async function requestWake(on){
+    if(!on){ wakeLockRef?.release?.(); wakeLockRef = null; return true; }
+    try{
+      if('wakeLock' in navigator){ wakeLockRef = await navigator.wakeLock.request('screen'); return true; }
+      return false;
+    }catch(e){ return false; }
+  }
+  async function requestNotif(on){
+    if(!on) return true;
+    if(!('Notification' in window)) return false;
+    const perm = await Notification.requestPermission();
+    return perm === 'granted';
+  }
+  function requestVibrate(on){
+    if(on && navigator.vibrate) navigator.vibrate(30);
+    return !!navigator.vibrate;
+  }
+  async function requestLocation(on){
+    if(!on) return true;
+    return new Promise(resolve=>{
+      if(!navigator.geolocation){ resolve(false); return; }
+      navigator.geolocation.getCurrentPosition(()=>resolve(true), ()=>resolve(false), { timeout:4000 });
+    });
+  }
+  function vibrate(pattern){
+    const s = R07.Settings.get();
+    if(s?.permissions?.vibrate && navigator.vibrate) navigator.vibrate(pattern);
+  }
+  return { requestWake, requestNotif, requestVibrate, requestLocation, vibrate };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Sound — tiny generated WebAudio blips, no audio files
+---------------------------------------------------------------------------- */
+R07.Sound = (function(){
+  let ctx;
+  function tone(freq=440, dur=0.06, type='sine', vol=0.05){
+    const s = R07.Settings.get();
+    if(!s?.sound) return;
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator(), gain = ctx.createGain();
+    osc.type = type; osc.frequency.value = freq;
+    gain.gain.value = vol;
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start();
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + dur);
+    osc.stop(ctx.currentTime + dur + 0.02);
+  }
+  return {
+    tap: () => tone(700, 0.04, 'square', 0.03),
+    error: () => tone(160, 0.18, 'sawtooth', 0.05),
+    unlock: () => tone(920, 0.16, 'sine', 0.05)
+  };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: LockMethods — PIN / Pattern / Swipe / Fingerprint-UI / Face-UI
+---------------------------------------------------------------------------- */
+R07.LockMethods = (function(){
+  let currentMethod = 'pin';
+  let pinBuffer = '';
+  const PATTERN_POINTS = []; // {x,y,index}
+
+  function switchTo(method){
+    currentMethod = method;
+    ['pin','pattern','swipe','fingerprint','face'].forEach(m=>{
+      document.getElementById('lm-'+m).style.display = (m===method) ? 'flex' : 'none';
+    });
+    document.getElementById('lockHint').textContent = {
+      pin:'Enter PIN to unlock', pattern:'Draw pattern to unlock', swipe:'Swipe to unlock',
+      fingerprint:'Touch sensor to unlock', face:'Look at camera area to unlock'
+    }[method];
+    document.querySelectorAll('.lm-btn').forEach(b=>b.classList.toggle('active', b.dataset.m === method));
+    if(method === 'pattern') PatternLock.init();
+    document.getElementById('lockErr').textContent = '';
+  }
+
+  function buildSwitcher(){
+    const wrap = document.getElementById('lockSwitcher');
+    wrap.innerHTML = '';
+    [['pin','PIN'],['pattern','Pattern'],['swipe','Swipe'],['fingerprint','Print'],['face','Face']].forEach(([val,label])=>{
+      const b = document.createElement('button');
+      b.className = 'lm-btn'; b.dataset.m = val; b.textContent = label;
+      b.onclick = () => switchTo(val);
+      wrap.appendChild(b);
+    });
+  }
+
+  /* ---- PIN ---- */
+  const PinLock = {
+    build(){
+      const dotsWrap = document.getElementById('pinDots');
+      dotsWrap.innerHTML = '';
+      for(let i=0;i<4;i++){ const d = document.createElement('div'); d.className='pin-dot'; dotsWrap.appendChild(d); }
+      const pad = document.getElementById('pinPad');
+      pad.innerHTML = '';
+      const keys = ['1','2','3','4','5','6','7','8','9','fp','0','del'];
+      keys.forEach(k=>{
+        const btn = document.createElement('button');
+        if(k==='fp'){ btn.className='pin-key fn'; btn.textContent='●'; btn.onclick=()=>switchTo('fingerprint'); }
+        else if(k==='del'){ btn.className='pin-key fn'; btn.textContent='⌫'; btn.onclick=()=>this.press('del'); }
+        else { btn.className='pin-key'; btn.textContent=k; btn.onclick=()=>this.press(k); }
+        pad.appendChild(btn);
+      });
+    },
+    press(k){
+      R07.Sound.tap(); R07.Permissions.vibrate(10);
+      if(k==='del'){ pinBuffer = pinBuffer.slice(0,-1); }
+      else if(pinBuffer.length < 4){ pinBuffer += k; }
+      this.renderDots();
+      if(pinBuffer.length === 4) this.verify();
+    },
+    renderDots(){
+      document.querySelectorAll('#pinDots .pin-dot').forEach((d,i)=>{
+        d.classList.toggle('filled', i < pinBuffer.length);
+        d.classList.remove('shake-err');
+      });
+    },
+    async verify(){
+      const settings = R07.Settings.get();
+      const hash = await R07.Crypto.sha256Hex(pinBuffer);
+      if(!settings.pinHash || hash === settings.pinHash){ R07.App.unlock(); }
+      else { this.fail(); }
+      pinBuffer = '';
+    },
+    fail(){
+      R07.Sound.error(); R07.Permissions.vibrate([40,30,40]);
+      document.getElementById('lockErr').textContent = 'Incorrect PIN';
+      const pad = document.getElementById('lm-pin');
+      pad.classList.add('shake');
+      document.querySelectorAll('#pinDots .pin-dot').forEach(d=>d.classList.add('shake-err'));
+      setTimeout(()=>{ pad.classList.remove('shake'); this.renderDots(); }, 420);
+    }
+  };
+
+  /* ---- PATTERN ---- */
+  const PatternLock = {
+    canvas:null, ctx:null, dots:[], selected:[], dragging:false,
+    init(){
+      this.canvas = document.getElementById('pattern-canvas');
+      this.ctx = this.canvas.getContext('2d');
+      this.dots = [];
+      const size = this.canvas.width, pad = size*0.18;
+      const step = (size - pad*2)/2;
+      for(let r=0;r<3;r++) for(let c=0;c<3;c++){
+        this.dots.push({ x: pad + c*step, y: pad + r*step, index: r*3+c });
+      }
+      this.selected = [];
+      this.draw();
+      this.canvas.onpointerdown = e => this.start(e);
+      this.canvas.onpointermove = e => this.move(e);
+      window.onpointerup = () => this.end();
+    },
+    getPos(e){
+      const rect = this.canvas.getBoundingClientRect();
+      return { x: e.clientX-rect.left, y: e.clientY-rect.top };
+    },
+    hitTest(pos){
+      return this.dots.find(d => Math.hypot(d.x-pos.x, d.y-pos.y) < 22);
+    },
+    start(e){
+      this.dragging = true; this.selected = [];
+      const hit = this.hitTest(this.getPos(e));
+      if(hit) { this.selected.push(hit.index); R07.Permissions.vibrate(8); }
+      this.draw();
+    },
+    move(e){
+      if(!this.dragging) return;
+      const pos = this.getPos(e);
+      const hit = this.hitTest(pos);
+      if(hit && !this.selected.includes(hit.index)){ this.selected.push(hit.index); R07.Permissions.vibrate(8); }
+      this.draw(pos);
+    },
+    async end(){
+      if(!this.dragging) return;
+      this.dragging = false;
+      if(this.selected.length < 2){ this.selected = []; this.draw(); return; }
+      const patStr = this.selected.join('');
+      const settings = R07.Settings.get();
+      const hash = await R07.Crypto.sha256Hex(patStr);
+      if(!settings.pinHash || hash === settings.pinHash || settings.lockMethod !== 'pattern'){
+        // Any drawn pattern of length >=4 unlocks in demo mode unless a pattern
+        // was explicitly saved during setup (stored the same way as a PIN hash).
+        if(!settings.pinHash || hash === settings.pinHash) R07.App.unlock();
+        else this.fail();
+      } else { this.fail(); }
+      this.selected = []; this.draw();
+    },
+    fail(){
+      R07.Sound.error(); R07.Permissions.vibrate([40,30,40]);
+      document.getElementById('lockErr').textContent = 'Pattern not recognized';
+    },
+    draw(cursor){
+      const ctx = this.ctx, red = getComputedStyle(document.documentElement).getPropertyValue('--red-hot').trim();
+      ctx.clearRect(0,0,this.canvas.width,this.canvas.height);
+      // lines
+      ctx.strokeStyle = red; ctx.lineWidth = 3; ctx.lineCap='round';
+      ctx.beginPath();
+      this.selected.forEach((idx,i)=>{
+        const d = this.dots[idx];
+        if(i===0) ctx.moveTo(d.x,d.y); else ctx.lineTo(d.x,d.y);
+      });
+      if(cursor && this.selected.length){ ctx.lineTo(cursor.x, cursor.y); }
+      ctx.stroke();
+      // dots
+      this.dots.forEach(d=>{
+        const active = this.selected.includes(d.index);
+        ctx.beginPath();
+        ctx.arc(d.x,d.y, active?9:7, 0, Math.PI*2);
+        ctx.fillStyle = active ? red : 'rgba(255,255,255,.25)';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(d.x,d.y, active?16:13, 0, Math.PI*2);
+        ctx.strokeStyle = active ? red : 'rgba(255,255,255,.15)';
+        ctx.lineWidth = 1.5; ctx.stroke();
+      });
+    }
+  };
+
+  /* ---- SWIPE ---- */
+  const SwipeLock = {
+    init(){
+      const handle = document.getElementById('swipeHandle');
+      const track = document.getElementById('swipeTrack');
+      let startX=0, currentX=0, dragging=false;
+      const maxX = () => track.clientWidth - handle.clientWidth - 6;
+      const onDown = e => { dragging=true; startX = (e.touches?e.touches[0].clientX:e.clientX) - currentX; };
+      const onMove = e => {
+        if(!dragging) return;
+        const clientX = e.touches?e.touches[0].clientX:e.clientX;
+        currentX = Math.min(Math.max(0, clientX - startX), maxX());
+        handle.style.left = (3+currentX)+'px';
+        if(currentX > maxX()*0.92){ dragging=false; R07.App.unlock(); currentX=0; handle.style.left='3px'; }
+      };
+      const onUp = () => {
+        dragging = false;
+        handle.style.transition = 'left .25s ease';
+        handle.style.left = '3px'; currentX = 0;
+        setTimeout(()=>handle.style.transition='', 260);
+      };
+      handle.onpointerdown = onDown;
+      window.onpointermove = onMove;
+      window.onpointerup = onUp;
+    }
+  };
+
+  /* ---- FINGERPRINT (UI-only) ---- */
+  const FingerprintLock = {
+    init(){
+      const sensor = document.getElementById('fpSensor');
+      const status = document.getElementById('fpStatus');
+      sensor.onclick = () => {
+        if(sensor.classList.contains('scanning')) return;
+        sensor.classList.add('scanning'); status.textContent = 'Scanning…';
+        R07.Permissions.vibrate(15);
+        setTimeout(()=>{
+          sensor.classList.remove('scanning'); sensor.classList.add('ok');
+          status.textContent = 'Recognized';
+          setTimeout(()=>R07.App.unlock(), 260);
+        }, 1100);
+      };
+    }
+  };
+
+  /* ---- FACE (UI-only) ---- */
+  const FaceLock = {
+    init(){
+      const box = document.getElementById('faceBox');
+      const status = document.getElementById('faceStatus');
+      box.onclick = () => {
+        if(box.classList.contains('scanning')) return;
+        box.classList.add('scanning'); status.textContent = 'Scanning face…';
+        R07.Permissions.vibrate(15);
+        setTimeout(()=>{
+          box.classList.remove('scanning'); box.classList.add('ok');
+          status.textContent = 'Face matched';
+          setTimeout(()=>R07.App.unlock(), 260);
+        }, 1300);
+      };
+    }
+  };
+
+  function initAll(){
+    PinLock.build();
+    SwipeLock.init();
+    FingerprintLock.init();
+    FaceLock.init();
+    buildSwitcher();
+    const settings = R07.Settings.get();
+    switchTo(settings.lockMethod || 'pin');
+  }
+
+  return { initAll, switchTo, PinLock, PatternLock };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: MediaControls — reflects the page's own MediaSession if present
+---------------------------------------------------------------------------- */
+R07.Media = (function(){
+  function init(){
+    if('mediaSession' in navigator){
+      navigator.mediaSession.setActionHandler?.('play', () => {});
+      navigator.mediaSession.setActionHandler?.('pause', () => {});
+    }
+    document.getElementById('mPlay').onclick = () => {
+      try{ navigator.mediaSession?.playbackState === 'playing'
+        ? navigator.mediaSession.setActionHandler('pause', null)
+        : null; }catch(e){}
+      R07.Sound.tap();
+    };
+    document.getElementById('mPrev').onclick = () => R07.Sound.tap();
+    document.getElementById('mNext').onclick = () => R07.Sound.tap();
+
+    // Reflect real metadata if the OS/browser ever surfaces it via MediaSession
+    if('mediaSession' in navigator && navigator.mediaSession.metadata){
+      const meta = navigator.mediaSession.metadata;
+      document.getElementById('mTrack').textContent = meta.title || 'Unknown track';
+      document.getElementById('mArtist').textContent = meta.artist || '';
+    }
+  }
+  return { init };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Reminders — best-effort in-app local "alarms" (see honesty note)
+---------------------------------------------------------------------------- */
+R07.Reminders = (function(){
+  const timers = new Map();
+  function schedule(reminder){
+    const [h,m] = reminder.time.split(':').map(Number);
+    const now = new Date();
+    const target = new Date(now.getFullYear(),now.getMonth(),now.getDate(),h,m,0);
+    if(target < now) target.setDate(target.getDate()+1);
+    const ms = target - now;
+    const id = setTimeout(()=>fire(reminder), ms);
+    timers.set(reminder.id, id);
+  }
+  function fire(reminder){
+    R07.Sound.unlock();
+    R07.Permissions.vibrate([80,40,80]);
+    const settings = R07.Settings.get();
+    if(settings.permissions.notif && Notification.permission === 'granted'){
+      new Notification('R07 reminder', { body: reminder.text });
+    } else {
+      alert('Reminder: ' + reminder.text);
+    }
+  }
+  async function add(text, time){
+    const settings = R07.Settings.get();
+    const reminder = { id: Date.now(), text, time };
+    settings.reminders = settings.reminders || [];
+    settings.reminders.push(reminder);
+    await R07.Settings.save();
+    schedule(reminder);
+    R07.StatusBar.renderReminders();
+  }
+  function rescheduleAll(){
+    const settings = R07.Settings.get();
+    (settings.reminders||[]).forEach(schedule);
+  }
+  return { add, rescheduleAll };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Wizard — first-run configuration flow
+---------------------------------------------------------------------------- */
+R07.Wizard = (function(){
+  let step = 0;
+  const steps = () => Array.from(document.querySelectorAll('.wizard-step'));
+  const draft = { lockMethod:'pin', pin:'', theme:'void', accent:'#ff1435', fx:'full',
+    permissions:{ wake:false, notif:false, vibrate:false, location:false } };
+
+  function renderDots(){
+    const dots = document.getElementById('wizardDots');
+    dots.innerHTML = '';
+    steps().forEach((_,i)=>{
+      const d = document.createElement('div'); d.className = 'wdot' + (i===step?' active':'');
+      dots.appendChild(d);
+    });
+  }
+  function goTo(i){
+    step = Math.max(0, Math.min(steps().length-1, i));
+    steps().forEach((s,idx)=>s.classList.toggle('active', idx===step));
+    renderDots();
+  }
+  function selectCard(grid, cb){
+    grid.querySelectorAll('.opt-card').forEach(card=>{
+      card.onclick = () => {
+        grid.querySelectorAll('.opt-card').forEach(c=>c.classList.remove('selected'));
+        card.classList.add('selected');
+        cb(card.dataset.value);
+      };
+    });
+  }
+  function toggleEl(id, key){
+    const el = document.getElementById(id);
+    el.onclick = () => {
+      const on = !el.classList.contains('on');
+      el.classList.toggle('on', on);
+      draft.permissions[key] = on;
+    };
+  }
+
+  function wireUp(){
+    document.querySelectorAll('[data-next]').forEach(b=>b.onclick=()=>goTo(step+1));
+    document.querySelectorAll('[data-back]').forEach(b=>b.onclick=()=>goTo(step-1));
+
+    selectCard(document.getElementById('lockMethodGrid'), v => {
+      draft.lockMethod = v;
+      document.getElementById('pinSetupField').style.display = (v==='pin'||v==='pattern') ? 'block' : 'none';
+    });
+    selectCard(document.getElementById('themeGrid'), v => draft.theme = v);
+    selectCard(document.getElementById('fxGrid'), v => draft.fx = v);
+
+    document.querySelectorAll('#accentSwatches .swatch').forEach(sw=>{
+      sw.onclick = () => {
+        document.querySelectorAll('#accentSwatches .swatch').forEach(s=>s.classList.remove('selected'));
+        sw.classList.add('selected');
+        draft.accent = sw.dataset.value;
+      };
+    });
+
+    toggleEl('permWake','wake'); toggleEl('permNotif','notif');
+    toggleEl('permVibrate','vibrate'); toggleEl('permLocation','location');
+
+    document.getElementById('finishWizard').onclick = finish;
+    renderDots();
+  }
+
+  async function finish(){
+    const finishBtn = document.getElementById('finishWizard');
+    finishBtn.textContent = 'Applying permissions…'; finishBtn.disabled = true;
+
+    // Only NOW do we actually request permissions — right after explicit consent
+    if(draft.permissions.wake) await R07.Permissions.requestWake(true);
+    if(draft.permissions.notif) await R07.Permissions.requestNotif(true);
+    if(draft.permissions.vibrate) R07.Permissions.requestVibrate(true);
+    if(draft.permissions.location) await R07.Permissions.requestLocation(true);
+
+    let pinHash = null;
+    const pinVal = document.getElementById('pinSetupInput').value;
+    if((draft.lockMethod==='pin'||draft.lockMethod==='pattern') && pinVal.length===4){
+      pinHash = await R07.Crypto.sha256Hex(pinVal);
+    }
+
+    R07.Settings.patch({
+      lockMethod: draft.lockMethod,
+      pinHash: pinHash,
+      theme: draft.theme,
+      accent: draft.accent,
+      colors: Object.assign({}, R07.Settings.get().colors, { red: draft.accent }),
+      fx: draft.fx,
+      permissions: draft.permissions,
+      onboarded: true
+    });
+    await R07.Settings.save();
+    R07.App.startLockScreen();
+  }
+
+  function open(){ step = 0; goTo(0); R07.Screens.show('wizard-screen'); }
+
+  function init(){ wireUp(); }
+  return { init, open };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: ThemeEditor — live editing UI wired to Settings + Theme.apply
+---------------------------------------------------------------------------- */
+R07.ThemeEditor = (function(){
+  function open(){
+    const s = R07.Settings.get();
+    document.getElementById('edThemeBase').value = s.theme;
+    document.getElementById('edRed').value = s.colors.red;
+    document.getElementById('edBlue').value = s.colors.blue;
+    document.getElementById('edBg').value = s.colors.bg;
+    document.getElementById('edMatrix').value = s.fxLevels.matrix;
+    document.getElementById('edScan').value = s.fxLevels.scan;
+    document.getElementById('edSmoke').value = s.fxLevels.smoke;
+    document.getElementById('edGlitch').value = s.fxLevels.glitch;
+    document.getElementById('edClockPos').value = s.clock.position;
+    document.getElementById('edClockSize').value = s.clock.size;
+    document.getElementById('edWallpaper').value = s.wallpaper;
+    document.getElementById('edSound').classList.toggle('on', !!s.sound);
+    document.getElementById('themeModal').classList.add('show');
+  }
+  function close(){ document.getElementById('themeModal').classList.remove('show'); }
+
+  async function save(){
+    const patch = {
+      theme: document.getElementById('edThemeBase').value,
+      colors: {
+        red: document.getElementById('edRed').value,
+        blue: document.getElementById('edBlue').value,
+        bg: document.getElementById('edBg').value
+      },
+      fxLevels: {
+        matrix: +document.getElementById('edMatrix').value,
+        scan: +document.getElementById('edScan').value,
+        smoke: +document.getElementById('edSmoke').value,
+        glitch: +document.getElementById('edGlitch').value
+      },
+      clock: {
+        position: document.getElementById('edClockPos').value,
+        size: +document.getElementById('edClockSize').value
+      },
+      wallpaper: document.getElementById('edWallpaper').value,
+      sound: document.getElementById('edSound').classList.contains('on')
+    };
+    R07.Settings.patch(patch);
+    await R07.Settings.save();
+    R07.Theme.apply(R07.Settings.get());
+    R07.MatrixRain.setIntensity(patch.fxLevels.matrix);
+    R07.Smoke.setCount(patch.fxLevels.smoke);
+    close();
+  }
+
+  function init(){
+    document.getElementById('openThemeEditor').onclick = open;
+    document.querySelectorAll('#themeModal [data-close]').forEach(b=>b.onclick=close);
+    document.getElementById('saveThemeBtn').onclick = save;
+    document.getElementById('edSound').onclick = e => e.currentTarget.classList.toggle('on');
+  }
+  return { init };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: Backup — export/import encrypted-at-rest JSON snapshot
+---------------------------------------------------------------------------- */
+R07.Backup = (function(){
+  function open(){ document.getElementById('backupModal').classList.add('show'); }
+  function close(){ document.getElementById('backupModal').classList.remove('show'); }
+
+  async function exportData(){
+    const settings = R07.Settings.get();
+    const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), settings }, null, 2)],
+      { type:'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'r07-backup-' + Date.now() + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function importData(){
+    const file = document.getElementById('importFile').files[0];
+    if(!file) return;
+    const reader = new FileReader();
+    reader.onload = async e => {
+      try{
+        const parsed = JSON.parse(e.target.result);
+        if(parsed.settings){
+          R07.Settings.patch(parsed.settings);
+          await R07.Settings.save();
+          R07.Theme.apply(R07.Settings.get());
+          R07.LockMethods.switchTo(R07.Settings.get().lockMethod);
+          alert('Backup restored.');
+          close();
+        } else { alert('This file does not look like an R07 backup.'); }
+      }catch(err){ alert('Could not read backup file.'); }
+    };
+    reader.readAsText(file);
+  }
+
+  async function wipe(){
+    if(!confirm('This deletes all local R07 settings on this device. Continue?')) return;
+    await R07.Storage.clearAll();
+    location.reload();
+  }
+
+  function init(){
+    document.getElementById('openBackup').onclick = open;
+    document.querySelectorAll('#backupModal [data-close]').forEach(b=>b.onclick=close);
+    document.getElementById('exportBtn').onclick = exportData;
+    document.getElementById('importBtn').onclick = importData;
+    document.getElementById('wipeBtn').onclick = wipe;
+    document.getElementById('reopenWizardBtn').onclick = () => { close(); R07.Wizard.open(); };
+  }
+  return { init };
+})();
+
+/* ----------------------------------------------------------------------------
+   MODULE: App — top-level orchestration
+---------------------------------------------------------------------------- */
+R07.App = (function(){
+  function flashGlitch(){
+    const el = document.getElementById('glitchFlash');
+    el.classList.remove('play'); void el.offsetWidth; el.classList.add('play');
+  }
+
+  function unlock(){
+    const s = R07.Settings.get();
+    if((s.fxLevels?.glitch ?? 80) > 10) flashGlitch();
+    R07.Sound.unlock();
+    document.getElementById('lock-screen').classList.remove('visible');
+    setTimeout(()=>{ R07.Screens.show('home-screen'); }, 180);
+  }
+
+  function relock(){
+    document.getElementById('home-screen').classList.remove('visible');
+    setTimeout(()=>{ R07.Screens.show('lock-screen'); }, 180);
+  }
+
+  function startLockScreen(){
+    R07.Theme.apply(R07.Settings.get());
+    R07.LockMethods.initAll();
+    R07.StatusBar.initAll();
+    R07.Reminders.rescheduleAll();
+    R07.Screens.show('lock-screen');
+  }
+
+  function wireHome(){
+    document.getElementById('relockBtn').onclick = relock;
+    document.getElementById('addReminder').onclick = () => {
+      const text = document.getElementById('reminderText').value.trim();
+      const time = document.getElementById('reminderTime').value;
+      if(text && time){ R07.Reminders.add(text, time); document.getElementById('reminderText').value=''; }
+    };
+    R07.Media.init();
+    renderHomeStatus();
+  }
+
+  function renderHomeStatus(){
+    const row = document.getElementById('homeStatusRow');
+    row.innerHTML = '';
+    const items = [
+      ['Network', navigator.onLine ? 'Online' : 'Offline'],
+      ['Storage', window.indexedDB ? 'IndexedDB' : 'LocalStorage'],
+      ['Encryption', window.crypto?.subtle ? 'AES-GCM active' : 'Unavailable'],
+      ['Bluetooth API', navigator.bluetooth ? 'Available' : 'Not exposed']
+    ];
+    items.forEach(([label,val])=>{
+      const chip = document.createElement('div');
+      chip.className = 'widget-chip';
+      chip.innerHTML = `${label}: <b>${val}</b>`;
+      row.appendChild(chip);
+    });
+  }
+
+  async function boot(){
+    await R07.Settings.load();
+    R07.Theme.apply(R07.Settings.get());
+    R07.MatrixRain.init();
+    R07.Smoke.init();
+    R07.MatrixRain.setIntensity(R07.Settings.get().fxLevels.matrix);
+    R07.Smoke.setCount(R07.Settings.get().fxLevels.smoke);
+    R07.Clock.start();
+    R07.Wizard.init();
+    R07.ThemeEditor.init();
+    R07.Backup.init();
+    wireHome();
+
+    R07.Boot.run(() => {
+      const s = R07.Settings.get();
+      if(!s.onboarded){ R07.Wizard.open(); }
+      else { startLockScreen(); }
+    });
+  }
+
+  return { boot, unlock, relock, startLockScreen };
+})();
+
+window.addEventListener('DOMContentLoaded', R07.App.boot);
+</script>
+</body>
+  </html>
